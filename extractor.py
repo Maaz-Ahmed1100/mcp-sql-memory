@@ -1,60 +1,40 @@
-"""
-extractor.py
-==================================================================
-Module 2: Extraction Engine for the Self-Hosted Dynamic Memory Server
-==================================================================
-
-Purpose
--------
-This module turns unstructured chat text into structured knowledge
-graph facts (Subject -> Predicate -> Object triples) and persists
-them via Module 1 (`db_manager.upsert_relation`).
-
-It deliberately knows NOTHING about SQL -- its only responsibilities
-are:
-    1. Prompt an LLM to extract facts as strict JSON.
-    2. Defensively validate/parse that JSON (LLMs occasionally
-       misbehave even under JSON mode).
-    3. Hand each extracted fact to the database layer, one at a time,
-       so a single malformed fact can never abort the rest of the
-       batch.
-"""
-
 import os
 import json
 import logging
-from typing import List, Dict, Any, Optional
+from typing import List, Dict, Any, Optional, Tuple
 
 from openai import OpenAI
 
-import db_manager  # Module 1
+import db_manager
 
+# load environment variables from env file
+try:
+    from dotenv import load_dotenv
+    load_dotenv()
+except ImportError:
+    env_path = os.path.join(os.path.dirname(__file__), ".env")
+    if os.path.exists(env_path):
+        with open(env_path, "r", encoding="utf-8") as f:
+            for line in f:
+                line = line.strip()
+                if line and not line.startswith("#") and "=" in line:
+                    k, v = line.split("=", 1)
+                    os.environ.setdefault(k.strip(), v.strip().strip("'\""))
+
+# setup logging
 logger = logging.getLogger("memory_server.extractor")
 logging.basicConfig(level=logging.INFO)
 
+# determine default model based on available api key
+if os.getenv("GROQ_API_KEY"):
+    DEFAULT_MODEL = "groq/compound-mini"
+else:
+    DEFAULT_MODEL = "gpt-4o-mini"
 
-# ----------------------------------------------------------------------
-# LLM configuration
-# ----------------------------------------------------------------------
-# Model is configurable via env var so it can be swapped without a
-# code change. Reads OPENAI_API_KEY from the environment automatically
-# via the OpenAI() client constructor.
-EXTRACTION_MODEL = os.getenv("MEMORY_EXTRACTION_MODEL", "gpt-4o-mini")
-
-# Facts below this confidence are dropped even if the model emits them
-# -- the prompt instructs the model not to emit them at all, but this
-# is a belt-and-suspenders backstop.
+EXTRACTION_MODEL = os.getenv("MEMORY_EXTRACTION_MODEL", DEFAULT_MODEL)
 MIN_CONFIDENCE = 0.5
 
-
-# ----------------------------------------------------------------------
-# System prompt
-# ----------------------------------------------------------------------
-# This prompt is the single most important piece of this module. It is
-# written to resist the two most common failure modes of LLM-based
-# extraction:
-#   (a) hallucinating facts that were not actually stated
-#   (b) returning malformed / free-text output instead of strict JSON
+# system prompt for extracting facts
 EXTRACTION_SYSTEM_PROMPT = """You are a precise Knowledge Graph fact-extraction engine.
 
 Your ONLY job is to read a piece of user chat text and extract explicit,
@@ -123,33 +103,27 @@ Output:
 
 
 class MemoryProcessor:
-    """
-    Orchestrates the full pipeline: raw text -> LLM extraction ->
-    validated facts -> persisted knowledge graph relations.
-    """
+    # orchestrates extraction and saving facts
+    def __init__(self, openai_client: Optional[OpenAI] = None, model: Optional[str] = None):
+        # configure client with groq or openai
+        if openai_client:
+            self.client = openai_client
+        elif os.getenv("GROQ_API_KEY"):
+            self.client = OpenAI(
+                api_key=os.getenv("GROQ_API_KEY"),
+                base_url=os.getenv("GROQ_BASE_URL", "https://api.groq.com/openai/v1"),
+            )
+        else:
+            self.client = OpenAI()
 
-    def __init__(self, openai_client: Optional[OpenAI] = None, model: str = EXTRACTION_MODEL):
-        # Dependency injection of the client is supported for testing
-        # (pass a mock/stub); otherwise a real client is built from the
-        # OPENAI_API_KEY environment variable.
-        self.client = openai_client or OpenAI()
-        self.model = model
+        self.model = model or EXTRACTION_MODEL
 
-    # ------------------------------------------------------------------
-    # Step 1: LLM call
-    # ------------------------------------------------------------------
-    def _extract_facts(self, text: str) -> List[Dict[str, Any]]:
-        """
-        Calls the LLM with the extraction system prompt and returns a
-        list of raw fact dicts. Returns an empty list on any failure
-        (API error, empty response, JSON parse error) rather than
-        raising -- extraction failures should degrade gracefully, not
-        take down the calling agent.
-        """
+    # call llm to get facts
+    def _extract_facts(self, text: str) -> Tuple[List[Dict[str, Any]], Optional[str]]:
         try:
             response = self.client.chat.completions.create(
                 model=self.model,
-                temperature=0,  # deterministic extraction, not creative writing
+                temperature=0,
                 response_format={"type": "json_object"},
                 messages=[
                     {"role": "system", "content": EXTRACTION_SYSTEM_PROMPT},
@@ -157,37 +131,31 @@ class MemoryProcessor:
                 ],
             )
         except Exception as exc:
-            logger.error(f"LLM extraction call failed: {exc}")
-            return []
+            err_msg = str(exc)
+            logger.error(f"LLM extraction call failed {err_msg}")
+            return [], err_msg
 
         raw_content = response.choices[0].message.content
         if not raw_content:
-            logger.warning("LLM returned empty content during extraction.")
-            return []
+            logger.warning("LLM returned empty content during extraction")
+            return [], "Empty response from LLM"
 
         try:
             parsed = json.loads(raw_content)
         except json.JSONDecodeError:
-            logger.error(f"LLM returned non-JSON content, discarding: {raw_content[:200]}")
-            return []
+            logger.error(f"LLM returned non JSON content {raw_content[:200]}")
+            return [], "Malformed JSON from LLM"
 
         facts = parsed.get("facts", [])
         if not isinstance(facts, list):
-            logger.error("LLM JSON did not contain a 'facts' list; discarding.")
-            return []
+            logger.error("LLM JSON did not contain a facts list")
+            return [], "Response missing facts list"
 
-        return facts
+        return facts, None
 
-    # ------------------------------------------------------------------
-    # Step 2: per-fact validation
-    # ------------------------------------------------------------------
+    # validate single fact
     @staticmethod
     def _is_valid_fact(fact: Dict[str, Any]) -> bool:
-        """
-        Defensive schema check on a single extracted fact before it
-        ever touches the database. LLMs occasionally omit fields or
-        return the wrong types even under JSON mode.
-        """
         required_keys = ("subject", "predicate", "object")
         if not all(
             key in fact and isinstance(fact[key], str) and fact[key].strip()
@@ -203,33 +171,16 @@ class MemoryProcessor:
 
         return float(confidence) >= MIN_CONFIDENCE
 
-    # ------------------------------------------------------------------
-    # Step 3: public entry point
-    # ------------------------------------------------------------------
+    # extract and save facts from message
     def process_message(self, text: str, tenant: str, project: str, user: str) -> Dict[str, Any]:
-        """
-        Full pipeline: extract facts from `text` and persist each one
-        via db_manager.upsert_relation, scoped to (tenant, project, user).
-
-        Returns a summary dict:
-            {
-                "extracted": int,   # total facts returned by the LLM
-                "persisted": int,   # facts that passed validation and were written
-                "skipped": int,     # facts dropped by validation or a DB error
-                "relation_ids": [int, ...],
-            }
-
-        A single bad fact (fails validation, or throws a DB error) is
-        logged and skipped -- it never aborts the rest of the batch.
-        """
-        raw_facts = self._extract_facts(text)
+        raw_facts, error_msg = self._extract_facts(text)
 
         persisted_ids: List[int] = []
         skipped = 0
 
         for fact in raw_facts:
             if not self._is_valid_fact(fact):
-                logger.warning(f"Skipping malformed/low-confidence fact: {fact}")
+                logger.warning(f"Skipping malformed or low confidence fact {fact}")
                 skipped += 1
                 continue
 
@@ -248,9 +199,7 @@ class MemoryProcessor:
                 )
                 persisted_ids.append(relation_id)
             except Exception as exc:
-                # A DB-level failure on one fact (e.g. a transient
-                # connection blip) should not lose the rest of the batch.
-                logger.error(f"Failed to persist fact {fact}: {exc}")
+                logger.error(f"Failed to persist fact {fact} {exc}")
                 skipped += 1
 
         summary = {
@@ -258,14 +207,12 @@ class MemoryProcessor:
             "persisted": len(persisted_ids),
             "skipped": skipped,
             "relation_ids": persisted_ids,
+            "error": error_msg,
         }
-        logger.info(f"process_message summary for {tenant}/{project}/{user}: {summary}")
+        logger.info(f"process_message summary for {tenant} {project} {user} {summary}")
         return summary
 
 
-# ----------------------------------------------------------------------
-# Manual smoke test (only runs when this file is executed directly)
-# ----------------------------------------------------------------------
 if __name__ == "__main__":
     db_manager.initialize_database()
 
@@ -276,4 +223,4 @@ if __name__ == "__main__":
         project="internal_bot",
         user="user_42",
     )
-    print(result)
+    print("Test result:", result)

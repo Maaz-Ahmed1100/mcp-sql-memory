@@ -2,7 +2,7 @@ import logging
 import traceback
 from typing import Any
 
-from mcp.server.fastmcp import FastMCP
+from fastmcp import FastMCP
 
 import db_manager
 import extractor
@@ -108,8 +108,12 @@ def remember_fact(text: str, tenant: str, project: str, user: str) -> str:
     if relation_ids:
         summary_parts.append(f"Relation IDs {relation_ids}")
 
-    # add empty info
-    if extracted == 0:
+    # add error or empty info
+    if result.get("error"):
+        summary_parts.append(
+            f"Extraction error: {result['error']}"
+        )
+    elif extracted == 0:
         summary_parts.append(
             "No facts found in text"
         )

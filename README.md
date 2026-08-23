@@ -21,7 +21,7 @@ extractor.py        # LLM extraction engine using OpenAI
 - OpenAI API key
 
 ```bash
-pip install mcp pyodbc openai
+pip install fastmcp pyodbc openai
 ```
 
 ## Environment variables
@@ -35,8 +35,9 @@ pip install mcp pyodbc openai
 | MEMORY_DB_PWD | None | SQL auth password |
 | MEMORY_DB_ENCRYPT | yes | Encrypt connection |
 | MEMORY_DB_TRUST_SERVER_CERT | yes | Trust self signed certs |
-| OPENAI_API_KEY | None | Your OpenAI API key |
-| MEMORY_EXTRACTION_MODEL | gpt-4o-mini | Model used for fact extraction |
+| OPENAI_API_KEY | None | OpenAI API key (if using OpenAI) |
+| GROQ_API_KEY | None | Groq API key (if using Groq) |
+| MEMORY_EXTRACTION_MODEL | groq/compound-mini / gpt-4o-mini | Model used for fact extraction |
 
 ## Running the server
 

@@ -13,7 +13,8 @@
         "MEMORY_DB_PWD": "your_sql_password",
         "MEMORY_DB_ENCRYPT": "yes",
         "MEMORY_DB_TRUST_SERVER_CERT": "yes",
-        "OPENAI_API_KEY": "sk-..."
+        "GROQ_API_KEY": "gsk_...",
+        "MEMORY_EXTRACTION_MODEL": "groq/compound-mini"
       }
     }
   }
