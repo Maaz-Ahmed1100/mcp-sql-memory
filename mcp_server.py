@@ -121,6 +121,146 @@ def remember_fact(text: str, tenant: str, project: str, user: str) -> str:
     return "\n".join(summary_parts)
 
 
+# retire a specific fact
+@mcp.tool()
+def forget_fact(
+    tenant: str,
+    project: str,
+    user: str,
+    subject: str,
+    predicate: str,
+    object: str,
+) -> str:
+    # check if scope is missing
+    if not all([tenant, project, user]):
+        return "All scope parameters are required"
+    if not all([subject, predicate, object]):
+        return "Subject predicate and object are all required"
+
+    try:
+        retired_count = db_manager.retire_relation(
+            tenant=tenant.strip(),
+            project=project.strip(),
+            user=user.strip(),
+            subject_name=subject.strip(),
+            predicate=predicate.strip(),
+            object_name=object.strip(),
+        )
+    except Exception as exc:
+        logger.error(f"forget_fact failed {traceback.format_exc()}")
+        return f"An error occurred while retiring the fact {exc}"
+
+    if retired_count == 0:
+        return (
+            f"No active fact found matching {subject} {predicate} {object} "
+            f"in scope {tenant} {project} {user}"
+        )
+
+    return (
+        f"Retired {retired_count} fact(s) {subject} {predicate} {object} "
+        f"in scope {tenant} {project} {user}"
+    )
+
+
+# search active facts by keyword
+@mcp.tool()
+def search_memory(tenant: str, project: str, user: str, query: str) -> str:
+    # check if scope is missing
+    if not all([tenant, project, user]):
+        return "All scope parameters are required"
+    if not query or not query.strip():
+        return "Search query is required"
+
+    try:
+        results = db_manager.query_relations(
+            tenant=tenant.strip(),
+            project=project.strip(),
+            user=user.strip(),
+            search_term=query.strip(),
+        )
+    except Exception as exc:
+        logger.error(f"search_memory failed {traceback.format_exc()}")
+        return f"An error occurred while searching memory {exc}"
+
+    if not results:
+        return f"No active facts matching '{query}' in scope {tenant} {project} {user}"
+
+    lines: list[str] = [
+        f"Search results for '{query}' in scope {tenant} {project} {user}",
+        f"Matches found {len(results)}",
+        "",
+    ]
+
+    for fact in results:
+        confidence_str = (
+            f"{fact['confidence']:.2f}" if fact.get("confidence") is not None else "na"
+        )
+        valid_from_str = (
+            fact["valid_from"].strftime("%Y %m %d %H %M UTC")
+            if fact.get("valid_from")
+            else "unknown"
+        )
+        lines.append(
+            f"Fact {fact['subject']} {fact['predicate']} {fact['object']} "
+            f"confidence {confidence_str} since {valid_from_str}"
+        )
+
+    return "\n".join(lines)
+
+
+# get full history for an entity
+@mcp.tool()
+def get_entity_history(tenant: str, project: str, user: str, entity_name: str) -> str:
+    # check if scope is missing
+    if not all([tenant, project, user]):
+        return "All scope parameters are required"
+    if not entity_name or not entity_name.strip():
+        return "Entity name is required"
+
+    try:
+        timeline = db_manager.get_entity_timeline(
+            tenant=tenant.strip(),
+            project=project.strip(),
+            user=user.strip(),
+            entity_name=entity_name.strip(),
+        )
+    except Exception as exc:
+        logger.error(f"get_entity_history failed {traceback.format_exc()}")
+        return f"An error occurred while retrieving entity history {exc}"
+
+    if not timeline:
+        return f"No history found for entity '{entity_name}' in scope {tenant} {project} {user}"
+
+    lines: list[str] = [
+        f"History for entity '{entity_name}' in scope {tenant} {project} {user}",
+        f"Total records {len(timeline)}",
+        "",
+    ]
+
+    for record in timeline:
+        status = "ACTIVE" if record.get("is_active") else "RETIRED"
+        confidence_str = (
+            f"{record['confidence']:.2f}" if record.get("confidence") is not None else "na"
+        )
+        valid_from_str = (
+            record["valid_from"].strftime("%Y %m %d %H %M UTC")
+            if record.get("valid_from")
+            else "unknown"
+        )
+        valid_to_str = (
+            record["valid_to"].strftime("%Y %m %d %H %M UTC")
+            if record.get("valid_to")
+            else "present"
+        )
+        lines.append(
+            f"[{status}] {record['subject']} {record['predicate']} {record['object']} "
+            f"confidence {confidence_str} from {valid_from_str} to {valid_to_str}"
+        )
+
+    return "\n".join(lines)
+
+
 # run server
 if __name__ == "__main__":
     mcp.run(transport="stdio")
+

@@ -432,6 +432,189 @@ def upsert_relation(
 
 
 # ----------------------------------------------------------------------
+# Retire path (soft delete)
+# ----------------------------------------------------------------------
+def retire_relation(
+    tenant: str,
+    project: str,
+    user: str,
+    subject_name: str,
+    predicate: str,
+    object_name: str,
+) -> int:
+    """
+    Soft-retires a specific active fact by setting IsActive=0 and
+    ValidTo=now. Returns the number of rows retired (0 if the fact
+    was not found or was already retired).
+    """
+    predicate = predicate.strip().upper().replace(" ", "_")
+    now = dt.datetime.utcnow()
+
+    with get_connection() as conn:
+        cursor = conn.cursor()
+
+        # resolve subject entity
+        cursor.execute(
+            """
+            SELECT EntityID FROM dbo.Entities
+            WHERE TenantID = ? AND ProjectID = ? AND UserID = ?
+              AND EntityName = ? AND IsActive = 1
+            """,
+            (tenant, project, user, subject_name.strip()),
+        )
+        subject_row = cursor.fetchone()
+        if not subject_row:
+            logger.info(f"retire_relation: subject '{subject_name}' not found")
+            return 0
+
+        # resolve object entity
+        cursor.execute(
+            """
+            SELECT EntityID FROM dbo.Entities
+            WHERE TenantID = ? AND ProjectID = ? AND UserID = ?
+              AND EntityName = ? AND IsActive = 1
+            """,
+            (tenant, project, user, object_name.strip()),
+        )
+        object_row = cursor.fetchone()
+        if not object_row:
+            logger.info(f"retire_relation: object '{object_name}' not found")
+            return 0
+
+        # retire the matching active relation
+        cursor.execute(
+            """
+            UPDATE dbo.Relations
+            SET IsActive = 0, ValidTo = ?
+            WHERE TenantID = ? AND ProjectID = ? AND UserID = ?
+              AND SubjectEntityID = ? AND PredicateType = ? AND ObjectEntityID = ?
+              AND IsActive = 1
+            """,
+            (now, tenant, project, user, subject_row.EntityID, predicate, object_row.EntityID),
+        )
+        retired_count = cursor.rowcount
+        logger.info(
+            f"Retired {retired_count} fact(s): "
+            f"{subject_name} -{predicate}-> {object_name} in {tenant}/{project}/{user}"
+        )
+        return retired_count
+
+
+# ----------------------------------------------------------------------
+# Timeline query (active + retired history for one entity)
+# ----------------------------------------------------------------------
+def get_entity_timeline(
+    tenant: str,
+    project: str,
+    user: str,
+    entity_name: str,
+) -> List[Dict[str, Any]]:
+    """
+    Returns all relations (active AND retired) where the given entity
+    appears as either subject or object, ordered by ValidFrom ascending.
+    This gives a full chronological audit trail for a single entity.
+    """
+    query = """
+        SELECT
+            r.RelationID,
+            s.EntityName  AS SubjectName,
+            s.EntityType  AS SubjectType,
+            r.PredicateType,
+            o.EntityName  AS ObjectName,
+            o.EntityType  AS ObjectType,
+            r.Confidence,
+            r.IsActive,
+            r.ValidFrom,
+            r.ValidTo,
+            r.SourceText
+        FROM dbo.Relations r
+        INNER JOIN dbo.Entities s ON s.EntityID = r.SubjectEntityID
+        INNER JOIN dbo.Entities o ON o.EntityID = r.ObjectEntityID
+        WHERE r.TenantID = ? AND r.ProjectID = ? AND r.UserID = ?
+          AND (s.EntityName = ? OR o.EntityName = ?)
+        ORDER BY r.ValidFrom ASC;
+    """
+    with get_connection() as conn:
+        cursor = conn.cursor()
+        cursor.execute(query, (tenant, project, user, entity_name.strip(), entity_name.strip()))
+        rows = cursor.fetchall()
+
+        return [
+            {
+                "relation_id": row.RelationID,
+                "subject": row.SubjectName,
+                "subject_type": row.SubjectType,
+                "predicate": row.PredicateType,
+                "object": row.ObjectName,
+                "object_type": row.ObjectType,
+                "confidence": row.Confidence,
+                "is_active": bool(row.IsActive),
+                "valid_from": row.ValidFrom,
+                "valid_to": row.ValidTo,
+                "source_text": row.SourceText,
+            }
+            for row in rows
+        ]
+
+
+# ----------------------------------------------------------------------
+# Search query (filter active relations by search term)
+# ----------------------------------------------------------------------
+def query_relations(
+    tenant: str,
+    project: str,
+    user: str,
+    search_term: str,
+) -> List[Dict[str, Any]]:
+    """
+    Returns all active relations where the subject name, predicate,
+    or object name contains the search term (case insensitive).
+    """
+    search_pattern = f"%{search_term.strip()}%"
+
+    query = """
+        SELECT
+            r.RelationID,
+            s.EntityName  AS SubjectName,
+            s.EntityType  AS SubjectType,
+            r.PredicateType,
+            o.EntityName  AS ObjectName,
+            o.EntityType  AS ObjectType,
+            r.Confidence,
+            r.ValidFrom
+        FROM dbo.Relations r
+        INNER JOIN dbo.Entities s ON s.EntityID = r.SubjectEntityID
+        INNER JOIN dbo.Entities o ON o.EntityID = r.ObjectEntityID
+        WHERE r.TenantID = ? AND r.ProjectID = ? AND r.UserID = ?
+          AND r.IsActive = 1
+          AND (
+              s.EntityName LIKE ?
+              OR r.PredicateType LIKE ?
+              OR o.EntityName LIKE ?
+          )
+        ORDER BY r.ValidFrom DESC;
+    """
+    with get_connection() as conn:
+        cursor = conn.cursor()
+        cursor.execute(query, (tenant, project, user, search_pattern, search_pattern, search_pattern))
+        rows = cursor.fetchall()
+
+        return [
+            {
+                "relation_id": row.RelationID,
+                "subject": row.SubjectName,
+                "subject_type": row.SubjectType,
+                "predicate": row.PredicateType,
+                "object": row.ObjectName,
+                "object_type": row.ObjectType,
+                "confidence": row.Confidence,
+                "valid_from": row.ValidFrom,
+            }
+            for row in rows
+        ]
+
+
+# ----------------------------------------------------------------------
 # Manual smoke test (only runs when this file is executed directly)
 # ----------------------------------------------------------------------
 if __name__ == "__main__":
@@ -445,3 +628,10 @@ if __name__ == "__main__":
     # This should retire the React fact and become the new active one.
     upsert_relation(TENANT, PROJECT, USER, "User", "uses_language", "Python", source_text="I use Python now")
     print("Context after fact #2:", get_active_context(TENANT, PROJECT, USER))
+
+    # Test search
+    print("Search for Python:", query_relations(TENANT, PROJECT, USER, "Python"))
+
+    # Test timeline
+    print("User timeline:", get_entity_timeline(TENANT, PROJECT, USER, "User"))
+
